@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A treemap, which is what the app is actually for: rectangles sized by file bytes. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#4FD1C5"
+        android:pathData="M30,30h26v48h-26z" />
+    <path
+        android:fillColor="#7C9CF5"
+        android:pathData="M58,30h20v22h-20z" />
+    <path
+        android:fillColor="#F2A65A"
+        android:pathData="M58,54h20v24h-20z" />
+</vector>
