@@ -5,10 +5,13 @@ import androidx.lifecycle.viewModelScope
 import com.mediaguardian.core.common.model.MediaRef
 import com.mediaguardian.core.data.db.MediaInsightEntity
 import com.mediaguardian.core.data.mapper.toMediaRef
+import com.mediaguardian.core.data.repository.CompressOutcomeState
 import com.mediaguardian.core.data.repository.CompressionRepository
+import com.mediaguardian.core.data.repository.ImageBatchItem
 import com.mediaguardian.core.data.repository.ImageCompressSettings
 import com.mediaguardian.core.data.repository.MediaRepository
 import com.mediaguardian.core.data.repository.TrashRepository
+import com.mediaguardian.core.data.repository.VideoBatchItem
 import com.mediaguardian.core.data.repository.VideoCompressSettings
 import com.mediaguardian.core.data.repository.VideoEstimate
 import com.mediaguardian.core.storage.delete.PendingConfirmation
@@ -34,6 +37,22 @@ import kotlinx.coroutines.withContext
 /** A video plus what a 720p re-encode would save, or null before it has been measured. */
 data class VideoRow(val ref: MediaRef, val estimate: VideoEstimate?)
 
+/** Where one file stands inside a batch, so its own row can say so. */
+enum class CompressStage { QUEUED, RUNNING, DONE, SKIPPED, FAILED }
+
+/** What a row of the list says about its own file. */
+data class CompressJob(
+    val stage: CompressStage,
+    val ratio: Float = 0f,
+    val savedBytes: Long = 0L,
+    val widthPx: Int = 0,
+    val heightPx: Int = 0,
+    val bitrateBps: Int = 0,
+    val fps: Int = 0,
+    val format: String? = null,
+    val reason: String? = null,
+)
+
 data class CompressUiState(
     val images: List<MediaInsightEntity> = emptyList(),
     val videos: List<VideoRow> = emptyList(),
@@ -42,6 +61,14 @@ data class CompressUiState(
     val marked: Set<Long> = emptySet(),
     /** Kept apart from [marked]: MediaStore image ids and video ids are separate sequences. */
     val markedVideos: Set<Long> = emptySet(),
+    /** Per-file state of the last image batch, keyed by media id. */
+    val imageJobs: Map<Long, CompressJob> = emptyMap(),
+    /** The last image batch's per-file detail, shown as a list rather than a line of notes. */
+    val imageResults: List<ImageBatchItem> = emptyList(),
+    /** Per-clip state of the last batch, keyed by media id. */
+    val videoJobs: Map<Long, CompressJob> = emptyMap(),
+    /** The last batch's per-clip detail, shown as a list rather than a line of notes. */
+    val videoResults: List<VideoBatchItem> = emptyList(),
     val busy: Boolean = false,
     val progress: MediaProgress? = null,
     val resultNotes: List<String> = emptyList(),
@@ -87,6 +114,10 @@ class CompressViewModel @Inject constructor(
         val videoSettings: VideoCompressSettings = VideoCompressSettings(),
         val marked: Set<Long> = emptySet(),
         val markedVideos: Set<Long> = emptySet(),
+        val imageJobs: Map<Long, CompressJob> = emptyMap(),
+        val imageResults: List<ImageBatchItem> = emptyList(),
+        val videoJobs: Map<Long, CompressJob> = emptyMap(),
+        val videoResults: List<VideoBatchItem> = emptyList(),
         val busy: Boolean = false,
         val progress: MediaProgress? = null,
         val notes: List<String> = emptyList(),
@@ -108,6 +139,10 @@ class CompressViewModel @Inject constructor(
             videoSettings = l.videoSettings,
             marked = l.marked,
             markedVideos = l.markedVideos,
+            imageJobs = l.imageJobs,
+            imageResults = l.imageResults,
+            videoJobs = l.videoJobs,
+            videoResults = l.videoResults,
             busy = l.busy,
             progress = l.progress,
             resultNotes = l.notes,
@@ -151,6 +186,10 @@ class CompressViewModel @Inject constructor(
 
     fun setVideoBitsPerPixel(bitsPerPixel: Double) {
         local.update { it.withVideoSettings(it.videoSettings.copy(bitsPerPixel = bitsPerPixel)) }
+    }
+
+    fun setVideoMaxFps(fps: Int) {
+        local.update { it.withVideoSettings(it.videoSettings.copy(maxFps = fps)) }
     }
 
     fun setKeepOriginalVideo(keep: Boolean) {
@@ -198,48 +237,160 @@ class CompressViewModel @Inject constructor(
         local.update { it.copy(markedVideos = it.videos.filter { row -> row.estimate?.worthwhile == true }.map { row -> row.ref.id }.toSet()) }
     }
 
+    /**
+     * Runs the image batch, and keeps every photo's own state along the way.
+     *
+     * A photo re-encodes in a blink, so there is no ratio worth reporting; what matters is that each
+     * row ends up saying what happened to it and why, and that a stopped batch says so instead of
+     * leaving rows stuck on "compressing".
+     */
     fun compressMarked() {
         val refs = state.value.markedRefs.map(MediaInsightEntity::toMediaRef)
         if (refs.isEmpty()) return
         run("正在压缩") {
             val settings = local.value.settings
-            val summary = compression.compressImages(refs, settings) { done, total ->
-                val ratio = if (total > 0) done.toFloat() / total.toFloat() else 0f
-                local.update { it.copy(progress = MediaProgress(done, total, "重编码图片", ratio)) }
+            local.update {
+                it.copy(
+                    imageJobs = refs.associate { ref -> ref.id to CompressJob(CompressStage.QUEUED) },
+                    imageResults = emptyList(),
+                )
             }
-            val message = buildString {
-                append("压缩 ${summary.shrunk}/${summary.attempted} 张，省下 ${megabytes(summary.freedBytes)} MB")
-                if (summary.skipped > 0) append("，跳过 ${summary.skipped} 张")
-                if (summary.awaitingConfirmation > 0) append("，原图待系统确认")
+            try {
+                val result = compression.compressImages(refs, settings) { done, total ->
+                    val id = refs.getOrNull(done - 1)?.id
+                    local.update { l ->
+                        val jobs = l.imageJobs.toMutableMap()
+                        if (id != null) {
+                            jobs[id] = (jobs[id] ?: CompressJob(CompressStage.QUEUED)).copy(stage = CompressStage.RUNNING)
+                        }
+                        val ratio = if (total > 0) done.toFloat() / total.toFloat() else 0f
+                        l.copy(progress = MediaProgress(done, total, "重编码图片", ratio), imageJobs = jobs)
+                    }
+                }
+                val summary = result.summary
+                val message = buildString {
+                    append("压缩 ${summary.shrunk}/${summary.attempted} 张，省下 ${megabytes(summary.freedBytes)} MB")
+                    if (summary.skipped > 0) append("，跳过 ${summary.skipped} 张")
+                    if (summary.awaitingConfirmation > 0) append("，原图待系统确认")
+                }
+                local.update { l ->
+                    val jobs = l.imageJobs.toMutableMap()
+                    result.items.forEach { item ->
+                        jobs[item.ref.id] = when (item.state) {
+                            CompressOutcomeState.DONE -> CompressJob(
+                                stage = CompressStage.DONE,
+                                ratio = 1f,
+                                savedBytes = item.savedBytes,
+                                widthPx = item.widthPx,
+                                heightPx = item.heightPx,
+                                format = item.format,
+                            )
+                            CompressOutcomeState.SKIPPED -> CompressJob(CompressStage.SKIPPED, reason = item.reason)
+                            CompressOutcomeState.FAILED -> CompressJob(CompressStage.FAILED, reason = item.reason)
+                        }
+                    }
+                    l.copy(
+                        progress = null,
+                        saved = l.saved + summary.freedBytes,
+                        notes = summary.notes,
+                        imageResults = result.items,
+                        imageJobs = jobs,
+                        // A finished photo must not stay marked for the next run.
+                        marked = l.marked - refs.map(MediaRef::id).toSet(),
+                    )
+                }
+                apply(sweeper.requestTrash(summary.pendingRows, summary.pendingUris, message))
+            } finally {
+                // A stopped batch leaves photos half-done; say so rather than leaving them "compressing".
+                local.update { l ->
+                    val jobs = l.imageJobs.mapValues { (_, job) ->
+                        if (job.stage == CompressStage.RUNNING || job.stage == CompressStage.QUEUED) {
+                            job.copy(stage = CompressStage.SKIPPED, reason = "已停止，这张照片没有压完")
+                        } else {
+                            job
+                        }
+                    }
+                    l.copy(imageJobs = jobs)
+                }
             }
-            local.update { it.copy(progress = null, saved = it.saved + summary.freedBytes, notes = summary.notes) }
-            apply(sweeper.requestTrash(summary.pendingRows, summary.pendingUris, message))
         }
     }
 
+    /**
+     * Runs the batch, and keeps every clip's own state along the way.
+     *
+     * The bar at the bottom says how far the batch has come; each row says how *its* clip is doing,
+     * because a four-minute clip next to a ten-second one cannot be judged by the same counter.
+     */
     fun transcodeMarkedVideos() {
         val refs = state.value.markedVideoRefs
         if (refs.isEmpty()) return
         run("正在转码") {
             val settings = local.value.videoSettings
-            val summary = compression.transcodeVideos(refs, settings) { current, total, ratio ->
-                local.update { it.copy(progress = MediaProgress(current, total, "重编码视频", ratio)) }
-            }
-            val message = buildString {
-                append("转码 ${summary.shrunk}/${summary.attempted} 个，省下 ${megabytes(summary.freedBytes)} MB")
-                if (summary.skipped > 0) append("，跳过 ${summary.skipped} 个")
-                if (summary.awaitingConfirmation > 0) append("，原片待系统确认")
-            }
             local.update {
                 it.copy(
-                    progress = null,
-                    saved = it.saved + summary.freedBytes,
-                    notes = summary.notes,
-                    // A cancelled or finished clip must not stay marked for the next run.
-                    markedVideos = it.markedVideos - refs.map(MediaRef::id).toSet(),
+                    videoJobs = refs.associate { ref -> ref.id to CompressJob(CompressStage.QUEUED) },
+                    videoResults = emptyList(),
                 )
             }
-            apply(sweeper.requestTrash(summary.pendingRows, summary.pendingUris, message))
+            try {
+                val result = compression.transcodeVideos(refs, settings) { current, total, ratio ->
+                    val id = refs.getOrNull(current - 1)?.id
+                    local.update { l ->
+                        val jobs = l.videoJobs.toMutableMap()
+                        if (id != null) {
+                            jobs[id] = (jobs[id] ?: CompressJob(CompressStage.QUEUED)).copy(stage = CompressStage.RUNNING, ratio = ratio)
+                        }
+                        l.copy(progress = MediaProgress(current, total, "重编码视频", ratio), videoJobs = jobs)
+                    }
+                }
+                val summary = result.summary
+                val message = buildString {
+                    append("转码 ${summary.shrunk}/${summary.attempted} 个，省下 ${megabytes(summary.freedBytes)} MB")
+                    if (summary.skipped > 0) append("，跳过 ${summary.skipped} 个")
+                    if (summary.awaitingConfirmation > 0) append("，原片待系统确认")
+                }
+                local.update { l ->
+                    val jobs = l.videoJobs.toMutableMap()
+                    result.items.forEach { item ->
+                        jobs[item.ref.id] = when (item.state) {
+                            CompressOutcomeState.DONE -> CompressJob(
+                                stage = CompressStage.DONE,
+                                ratio = 1f,
+                                savedBytes = item.savedBytes,
+                                widthPx = item.widthPx,
+                                heightPx = item.heightPx,
+                                bitrateBps = item.bitrateBps,
+                                fps = item.fps,
+                            )
+                            CompressOutcomeState.SKIPPED -> CompressJob(CompressStage.SKIPPED, reason = item.reason)
+                            CompressOutcomeState.FAILED -> CompressJob(CompressStage.FAILED, reason = item.reason)
+                        }
+                    }
+                    l.copy(
+                        progress = null,
+                        saved = l.saved + summary.freedBytes,
+                        notes = summary.notes,
+                        videoResults = result.items,
+                        videoJobs = jobs,
+                        // A cancelled or finished clip must not stay marked for the next run.
+                        markedVideos = l.markedVideos - refs.map(MediaRef::id).toSet(),
+                    )
+                }
+                apply(sweeper.requestTrash(summary.pendingRows, summary.pendingUris, message))
+            } finally {
+                // A stopped batch leaves clips half-done; say so rather than leaving them "转码中".
+                local.update { l ->
+                    val jobs = l.videoJobs.mapValues { (_, job) ->
+                        if (job.stage == CompressStage.RUNNING || job.stage == CompressStage.QUEUED) {
+                            job.copy(stage = CompressStage.SKIPPED, reason = "已停止，这个片段没有转完")
+                        } else {
+                            job
+                        }
+                    }
+                    l.copy(videoJobs = jobs)
+                }
+            }
         }
     }
 

@@ -1,6 +1,7 @@
 package com.mediaguardian.core.common.compress
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -76,6 +77,163 @@ class VideoBudgetTest {
 
         assertTrue("before=$before after=$after", after < before)
     }
+
+    @Test
+    fun `a frame-rate cap only ever lowers the rate`() {
+        assertEquals(30, VideoBudget.effectiveFps(60, 30))
+        assertEquals(24, VideoBudget.effectiveFps(24, 30))
+        assertEquals(24, VideoBudget.effectiveFps(24, 24))
+    }
+
+    @Test
+    fun `an uncapped source keeps its own rate and an unknown one falls back to the assumption`() {
+        assertEquals(60, VideoBudget.effectiveFps(60, 0))
+        assertEquals(VideoBudget.ASSUMED_FPS, VideoBudget.effectiveFps(0, 0))
+        assertEquals(24, VideoBudget.effectiveFps(0, 24))
+    }
+
+    @Test
+    fun `a timestamp lands on the frame of the target timeline it opens`() {
+        assertEquals(0L, VideoBudget.frameIndexAt(0L, 30))
+        assertEquals(30L, VideoBudget.frameIndexAt(1_000_000L, 30))
+        assertEquals(0L, VideoBudget.frameIndexAt(33_333L, 30))
+        assertEquals(1L, VideoBudget.frameIndexAt(33_334L, 30))
+    }
+
+    @Test
+    fun `a 60 fps clip capped to 30 keeps exactly half of its frames`() {
+        val gate = VideoFrameGate(sourceFps = 60, targetFps = 30)
+
+        var accepted = 0
+        for (frame in 0 until 60) {
+            if (gate.accepts(frame * 1_000_000L / 60L)) accepted++
+        }
+
+        assertEquals(30, accepted)
+        assertEquals(30, gate.dropped)
+    }
+
+    @Test
+    fun `the frames that survive are retimed onto the target grid`() {
+        val gate = VideoFrameGate(sourceFps = 60, targetFps = 30)
+
+        val stamps = mutableListOf<Long>()
+        for (frame in 0 until 60) {
+            if (gate.accepts(frame * 1_000_000L / 60L)) stamps += gate.outputTimestampUs()
+        }
+
+        assertEquals(30, stamps.size)
+        assertEquals(listOf(0L, 33_333L, 66_666L, 100_000L), stamps.take(4))
+    }
+
+    @Test
+    fun `a rate that does not divide the target still ends up on the target rate`() {
+        val gate = VideoFrameGate(sourceFps = 50, targetFps = 30)
+
+        var accepted = 0
+        for (frame in 0 until 50) {
+            if (gate.accepts(frame * 1_000_000L / 50L)) accepted++
+        }
+
+        // Taking every second frame would leave 25 — the target rate is what has to come out.
+        assertEquals(30, accepted)
+        assertEquals(20, gate.dropped)
+    }
+
+    @Test
+    fun `two frames inside one slice of the target timeline cannot both survive`() {
+        val gate = VideoFrameGate(sourceFps = 60, targetFps = 30)
+
+        assertTrue(gate.accepts(0L))
+        assertFalse(gate.accepts(16_666L))
+        assertFalse(gate.accepts(33_332L))
+        assertTrue(gate.accepts(50_000L))
+    }
+
+    @Test
+    fun `without a cap every frame survives and the timestamps are left alone`() {
+        val gate = VideoFrameGate(sourceFps = 30, targetFps = 30)
+
+        assertFalse(gate.retimes)
+        for (frame in 0 until 30) {
+            assertTrue(gate.accepts(frame * 33_333L))
+        }
+        assertEquals(0, gate.dropped)
+    }
+
+    @Test
+    fun `the plan pays for the audio track the copy carries over untouched`() {
+        val plan = VideoBudget.plan(source(), 1280, 0.06, 0, 128_000L)
+
+        assertEquals(VideoFrameSize(1280, 720), VideoFrameSize(plan.widthPx, plan.heightPx))
+        assertEquals(30, plan.fps)
+        assertEquals(1_658_880L, plan.bitrateBps)
+        // (1 658 880 + 128 000) bps × 60 s ÷ 8.
+        assertEquals(13_401_600L, plan.estimatedBytes)
+    }
+
+    @Test
+    fun `an audio track that cannot be read falls back to the rate the caller assumed`() {
+        val source = source(videoBitrateBps = 6_000_000L, audioBitrateBps = 0L)
+
+        val plan = VideoBudget.plan(source, 1280, 0.06, 0, 128_000L)
+
+        assertEquals(13_401_600L, plan.estimatedBytes)
+    }
+
+    @Test
+    fun `the pictures budget is the video track's own rate rather than the container's total`() {
+        val source = source(videoBitrateBps = 500_000L, audioBitrateBps = 128_000L)
+
+        val plan = VideoBudget.plan(source, 1920, 0.5, 0, 128_000L)
+
+        assertEquals(500_000L, plan.bitrateBps)
+    }
+
+    @Test
+    fun `a container that states no track rates splits its own total between pictures and sound`() {
+        val source = source(videoBitrateBps = 0L, audioBitrateBps = 2_000_000L)
+
+        assertEquals(6_000_000L, source.videoOnlyBitrateBps)
+    }
+
+    @Test
+    fun `a frame-rate cap lowers the rate and with it the predicted size`() {
+        val source = source(fps = 60)
+
+        val full = VideoBudget.plan(source, 1280, 0.06, 0, 128_000L)
+        val capped = VideoBudget.plan(source, 1280, 0.06, 30, 128_000L)
+
+        assertEquals(60, full.fps)
+        assertEquals(30, capped.fps)
+        assertTrue("full=${full.estimatedBytes} capped=${capped.estimatedBytes}", capped.estimatedBytes < full.estimatedBytes)
+    }
+
+    @Test
+    fun `the estimate never promises a copy bigger than the source`() {
+        val source = source(durationMillis = 3_600_000L, sizeBytes = 1_000_000L)
+
+        val plan = VideoBudget.plan(source, 1280, 0.06, 0, 128_000L)
+
+        assertEquals(1_000_000L, plan.estimatedBytes)
+    }
+
+    private fun source(
+        fps: Int = 30,
+        videoBitrateBps: Long = 6_000_000L,
+        audioBitrateBps: Long = 128_000L,
+        durationMillis: Long = 60_000L,
+        sizeBytes: Long = 200_000_000L,
+    ) = VideoSource(
+        widthPx = 1920,
+        heightPx = 1080,
+        fps = fps,
+        containerBitrateBps = 8_000_000L,
+        videoBitrateBps = videoBitrateBps,
+        audioBitrateBps = audioBitrateBps,
+        durationMillis = durationMillis,
+        sizeBytes = sizeBytes,
+    )
 
     private fun predicted(widthPx: Int, heightPx: Int, targetLongEdgePx: Int): Long {
         val size = VideoBudget.scaledDimensions(widthPx, heightPx, targetLongEdgePx)

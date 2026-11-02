@@ -7,6 +7,46 @@ import kotlin.math.roundToLong
 data class VideoFrameSize(val widthPx: Int, val heightPx: Int)
 
 /**
+ * What the source is, in the numbers a target is computed from.
+ *
+ * The bitrates are kept apart on purpose: the container's total covers pictures and sound together,
+ * while the copy's video part may only spend what the pictures were spending.
+ */
+data class VideoSource(
+    val widthPx: Int,
+    val heightPx: Int,
+    val fps: Int,
+    /** The container's total rate. */
+    val containerBitrateBps: Long,
+    /** The video track's own rate, when the container states it. */
+    val videoBitrateBps: Long,
+    /** The audio track's rate; the copy carries the sound over untouched, so this is what it costs. */
+    val audioBitrateBps: Long,
+    val durationMillis: Long,
+    val sizeBytes: Long,
+) {
+    /**
+     * The pictures' share of the source. A re-encode is capped by the video bytes rather than by the
+     * container's total, which would let the sound's budget be spent on pictures.
+     */
+    val videoOnlyBitrateBps: Long
+        get() = when {
+            videoBitrateBps > 0L -> videoBitrateBps
+            audioBitrateBps > 0L -> (containerBitrateBps - audioBitrateBps).coerceAtLeast(0L)
+            else -> containerBitrateBps
+        }
+}
+
+/** The copy a transcode would produce, sized before anything runs. */
+data class VideoPlan(
+    val widthPx: Int,
+    val heightPx: Int,
+    val fps: Int,
+    val bitrateBps: Long,
+    val estimatedBytes: Long,
+)
+
+/**
  * The two numbers that decide how small a re-encode comes out.
  *
  * They live here, rather than inside the MediaCodec classes, because both the estimate shown before
@@ -56,7 +96,85 @@ object VideoBudget {
         return (bits / 8f).toLong().coerceAtLeast(0L)
     }
 
+    /**
+     * The copy a request would produce.
+     *
+     * The sound is copied rather than re-encoded, so the estimate has to pay for the track that is
+     * already there: assuming a smaller audio rate would promise bytes the copy will never have.
+     */
+    fun plan(
+        source: VideoSource,
+        targetLongEdgePx: Int,
+        bitsPerPixel: Double,
+        maxFps: Int,
+        fallbackAudioBitrateBps: Long,
+    ): VideoPlan {
+        val size = scaledDimensions(source.widthPx, source.heightPx, targetLongEdgePx)
+        val fps = effectiveFps(source.fps, maxFps)
+        val bitrate = targetBitrateBps(size, fps, bitsPerPixel, source.videoOnlyBitrateBps)
+        val audio = if (source.audioBitrateBps > 0L) source.audioBitrateBps else fallbackAudioBitrateBps
+        val bytes = outputBytesOf(bitrate, audio, source.durationMillis)
+        // A copy bigger than the source is never kept, so promising that size would be a lie.
+        return VideoPlan(size.widthPx, size.heightPx, fps, bitrate, bytes.coerceAtMost(source.sizeBytes))
+    }
+
+    /**
+     * The rate the encoder should run at: the source's own, or the cap the user picked.
+     *
+     * A cap can only lower the rate, never invent one — a 24 fps source asked for 30 fps stays 24,
+     * because raising it would mean duplicating frames the source never had.
+     */
+    fun effectiveFps(sourceFps: Int, maxFps: Int): Int {
+        if (maxFps <= 0) return if (sourceFps > 0) sourceFps else ASSUMED_FPS
+        if (sourceFps <= 0) return maxFps
+        return minOf(sourceFps, maxFps)
+    }
+
+    /** Which frame of the output timeline a timestamp lands on; whole frames are what a rate is made of. */
+    fun frameIndexAt(presentationTimeUs: Long, fps: Int): Long =
+        if (fps <= 0) 0L else presentationTimeUs * fps / 1_000_000L
+
     private const val MAX_BITRATE_BPS = 2_147_483_647L
 
     private fun even(pixels: Float): Int = (pixels.roundToInt() / 2) * 2
+}
+
+/**
+ * Drops frames to honour a frame-rate cap.
+ *
+ * A frame belongs to the output when it opens a new slice of the target timeline, which keeps the
+ * choice independent of the order the decoder hands frames over. The frames that survive are then
+ * retimed onto that timeline: a 60 fps clip capped to 30 comes out evenly spaced at 30 fps instead of
+ * in irregular jumps, and the sound keeps its own timestamps so the two stay lined up.
+ */
+class VideoFrameGate(private val sourceFps: Int, private val targetFps: Int) {
+
+    private var lastIndex = Long.MIN_VALUE
+    private var kept = 0
+
+    /** True when a cap is in force and the output timeline has to be rebuilt. */
+    val retimes: Boolean get() = targetFps > 0 && sourceFps > targetFps
+
+    /** How many frames were left out to honour the cap. */
+    var dropped: Int = 0
+        private set
+
+    /** True when this frame belongs in the output. */
+    fun accepts(presentationTimeUs: Long): Boolean {
+        if (!retimes) return true
+        val index = VideoBudget.frameIndexAt(presentationTimeUs, targetFps)
+        if (index == lastIndex) {
+            dropped++
+            return false
+        }
+        lastIndex = index
+        return true
+    }
+
+    /** The timestamp the next kept frame gets on the output timeline. */
+    fun outputTimestampUs(): Long {
+        val stamp = kept * 1_000_000L / targetFps
+        kept++
+        return stamp
+    }
 }

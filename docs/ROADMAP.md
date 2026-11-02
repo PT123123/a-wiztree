@@ -5,18 +5,37 @@
 
 ## P0：把「已实现」与「未实现」的边界守住
 
-### 视频真转码的真机验收（管线已接入，0.1.8 已投 lanpub，待装验收）
+### 视频真转码的真机验收（0.1.9 已投 lanpub 并装到平板，验收项待跑）
 - 现状：`VideoTranscodePipeline` 已把 MediaExtractor → 解码 → 字节缓冲归一化(NV12/I420) → 编码(AVC) →
   MediaMuxer 这条链跑通，音频直通、`KEY_ROTATION` 保留、取消与异常都删半成品；压缩页有独立设置、
-  「标记值得转码」、逐文件进度与「停止」（ADR-0007）。`VideoBudget` 的 11 个纯 JVM 用例钉住了码率与
-  体积公式，但**编译与离线用例都看不见一个真的 MP4**。0.1.8 的包已投进局域网仓库，可从平板自装升级。
+  「标记值得转码」、逐文件进度与「停止」（ADR-0007）。**帧率档位、估算口径、副本保护与逐文件结果清单**
+  也已接上（ADR-0008）：三档帧率只压不抬、抽帧按 PTS 分桶、估算按源片音轨的真实码率计账、同名副本
+  另存编号文件、写前预检空间、硬编优先、每段自己的状态与批次清单。`VideoBudget` 与两个新套件共 38 个
+  纯 JVM 用例钉住了这些口径（四个故意改坏的 control 实跑会红），但**编译与离线用例都看不见一个真的
+  MP4**。ADR-0007 那条链的包（0.1.8）已经投过局域网仓库；ADR-0008 的这些细节在 0.1.9 的包里，已随 0.1.9 装到平板（2026-11-02 冷启动无崩溃）。
 - 缺的是：装机跑一次 ROADMAP 原来写的验收——30 秒 1080p 在中端机上转出 720p、`CompressReport.isWin`
   为真、原片进系统回收站且确认后释放体积；顺带看三件事：转出文件在系统相册里能不能播（时间戳与
   旋转标记最容易在这里出问题）、分钟级转码期间界面是否仍响应「停止」、发热与掉电是否可接受。
-- 之后再谈：缩放换成 GL 路线（画质）、按场景自适应码率、HEVC 编码档位。
+- 新增待验：帧率档位压到 24 帧的片段，时长与音画同步是否还在（抽帧门重排了时间戳）；「跟源」档在
+  60 fps 源片上是否真的不抽帧；第二次转码同一个文件是否拿到 `.mg(2).mp4` 而不是覆盖；空间不够时
+  拒绝的理由是否说清了；这台机器挑到的硬编是否真的比软编快。
+- 之后再谈：缩放换成 GL 路线（画质）、按场景自适应码率、HEVC 编码档位、音频重编（AAC）——
+  最后一项能让音轨体积也降下来，但要开第二条 MediaCodec 链路。
+
+### 照片压缩的真机验收（0.1.9 已投 lanpub 并装到平板，验收项待跑）
+- 现状：`ImageCompressor` 这轮做细（ADR-0009）：按 EXIF 把副本转正（转在前、镜像在后）、
+  按像素决定格式（还有透明像素的照片写 PNG，其余写 JPEG）、副本把原片的 GPS·机型·拍摄时间抄过去、
+  副本同名就编号（`同名.mg.jpg` / `.mg(2).jpg`）、写前预检空间、原地覆盖那条路删掉、
+  画质从数字滑杆改成四档取舍、每张照片有自己的状态与「本轮压缩结果」清单。
+  三组新套件共 19 个纯 JVM 用例钉住规则（五个故意改坏的 control 实跑会红），
+  但**编译与离线用例都看不见一张真的照片**。
+- 缺的是：装机跑一次验收——横着拍的照片压完是正的、带透明通道的截图压完透明区域不是黑的、
+  副本在相册里仍能显示原来的地点与机型、压完不比原图小的照片要被丢弃并说清原因、
+  对同一个文件压两次拿到 `.mg(2).jpg` 而不是覆盖、目录塞满时当场拒绝并说清「剩多少、要多少」。
+- 之后再谈：压缩结果写回 MediaStore（见上一条）、HEIC/WebP 源、带 EXIF 缩略图的副本。
 
 ### 压缩结果写回 MediaStore
-- 现状：`ImageCompressor` 只处理文件系统路径，产物写成 `同名.mg.jpg` 新文件并触发
+- 现状：`ImageCompressor` 只处理文件系统路径，产物写成 `同名.mg.jpg`（或 `.mg(2).jpg`）新文件并触发
   `MediaScannerHost.scan()`；原图走回收站。
 - 缺的是：对没有 `path` 的 MediaStore 行用 `content://` URI 写入（`openOutputStream` /
   `MediaStore.createWriteRequest`），避免相册里出现「一份原图 + 一份 .mg.jpg」的重复观感。
@@ -101,10 +120,19 @@
   `ImageQualityMetrics`、`ScreenshotHeuristics`、`ByteFormat`、`PathUtils`、`MediaGuardianConfig`、
   `MediaRef` 桥接、`DeletionPolicy`），以及扫描链上两块新代码：`LiveTreeRepository`（内存树的
   可达性/占位/替换/节奏）与 `FileSystemScanEngine` 的 `LiveDirs` 时序（靠 `PathMimeType` 注入点
-  才能脱离 Android 运行）；本轮再加四组：`PhotoCategorizerTest` 7（九类规则表的先后次序，含「微信另存
+  才能脱离 Android 运行）；照片归类那轮加四组：`PhotoCategorizerTest` 7（九类规则表的先后次序，含「微信另存
   的照片仍带 EXIF」这类抢判）、`GeoClusterTest` 9（距离、邻格窗口、高纬度拆分）、
   `VideoBudgetTest` 11（码率与目标体积公式——估算与真转码共用它）、`MigrationColumnDefaultsTest` 5
-  （读回导出的 schema JSON 比对迁移 SQL）。跑法见 PLAN「构建与校验」。仍未覆盖的部分：
+  （读回导出的 schema JSON 比对迁移 SQL）；视频转码细节这轮再加三组：`VideoBudgetTest` 扩到 25
+  （帧率档位只能压低、PTS 分桶抽帧 60→30 与 50→30、重排时间戳、估算按音轨真实码率计账、
+  产物体积不超过源片）、`CopyPlanTest` 9（副本同名时的编号、空间预检的理由文案；图片与视频共用
+  这一支）、`VideoEncoderChoiceTest` 4（硬编优先、吃不下时退到软编、都不声称时仍试第一个）；
+  照片压缩细节这轮再加两组：`CopyPlanTest`（同上，与视频共用）与 `ImageCompressPlanTest` 6
+  （长边上限与不变形、透明判定决定格式）、`ImageOrientationTest` 4（EXIF 四个转角与四个镜像方向）。
+  视频那轮的四个 control 变异（副本不编号、估算漏掉音轨、抽帧改成「每 N 帧留一帧」、硬编优先去掉）
+  与照片这轮的五个（副本不编号、空间预检去掉、一律 JPEG、方向不转、镜像不翻）实跑都会红，
+  恢复后全绿；全仓现为 28 个套件 212 个用例（5 个因本机环境限制 skipped）。跑法见 PLAN「构建与校验」。
+  仍未覆盖的部分：
   `VideoTranscodePipeline` 的缓冲循环与 `FrameWriter` 的 stride 处理（要 MediaCodec 才能跑，属于仪器
   测试）、`ExifProbe` 与 `GeocoderPlaceNameResolver`（要真文件与真框架）、
   `ConfirmationQueue` 的分批/回滚（要 `Uri.parse` 与 `IntentSenderRequest`，需要 Robolectric）、

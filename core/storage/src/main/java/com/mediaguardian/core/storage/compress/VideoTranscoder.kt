@@ -1,8 +1,13 @@
 package com.mediaguardian.core.storage.compress
 
 import android.content.Context
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
+import com.mediaguardian.core.common.compress.CopyPlan
 import com.mediaguardian.core.common.compress.VideoBudget
+import com.mediaguardian.core.common.compress.VideoPlan
+import com.mediaguardian.core.common.compress.VideoSource
 import com.mediaguardian.core.common.model.MediaKind
 import com.mediaguardian.core.storage.di.IoDispatcher
 import com.mediaguardian.core.storage.media.MediaUris
@@ -21,8 +26,30 @@ data class VideoProbe(
     val heightPx: Int,
     val sizeBytes: Long,
     val mime: String?,
+    /** The source's own frame rate, read off the video track; zero when the container does not say. */
+    val fps: Int = 0,
+    /** The video track's rate alone, so a re-encode is capped by the pictures and not by the sound. */
+    val videoBitrateBps: Long = 0L,
+    /** The audio track's rate; the copy carries the sound over untouched, so this is what it costs. */
+    val audioBitrateBps: Long = 0L,
+    val hasAudio: Boolean = false,
 ) {
     val durationSeconds: Int get() = (durationMillis / 1000).toInt()
+
+    /** What the video part of the source was using, which is the ceiling for the new video part. */
+    val sourceVideoBitrateBps: Long get() = toSource().videoOnlyBitrateBps
+
+    /** The same facts in the shape the budget reasons about. */
+    fun toSource(): VideoSource = VideoSource(
+        widthPx = widthPx,
+        heightPx = heightPx,
+        fps = fps,
+        containerBitrateBps = bitrateBps,
+        videoBitrateBps = videoBitrateBps,
+        audioBitrateBps = audioBitrateBps,
+        durationMillis = durationMillis,
+        sizeBytes = sizeBytes,
+    )
 }
 
 data class VideoCompressRequest(
@@ -31,7 +58,13 @@ data class VideoCompressRequest(
     val targetLongEdgePx: Int = 1280,
     /** Bits per pixel per frame, the usual quality proxy for H.264 targets. */
     val bitsPerPixel: Double = 0.06,
-    val audioBitrateBps: Int = 64_000,
+    /** A frame-rate cap; 0 keeps the source's own rate. */
+    val maxFps: Int = 0,
+    /**
+     * Only used when the source's audio rate could not be read. The sound is copied, never
+     * re-encoded, so this number describes the track that is already there — not a target.
+     */
+    val audioBitrateBps: Int = 128_000,
 )
 
 class TranscodeUnavailable(reason: String) : UnsupportedOperationException(reason)
@@ -48,7 +81,7 @@ class TranscodeUnavailable(reason: String) : UnsupportedOperationException(reaso
  */
 interface VideoTranscoder {
     fun probe(path: String): VideoProbe?
-    fun estimatedOutputBytes(request: VideoCompressRequest, probe: VideoProbe): Long
+    fun planFor(request: VideoCompressRequest, probe: VideoProbe): VideoPlan
     suspend fun transcode(
         request: VideoCompressRequest,
         onProgress: (Float) -> Unit,
@@ -72,6 +105,7 @@ class MediaCodecVideoTranscoder @Inject constructor(
             val bitrate = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)?.toLongOrNull() ?: 0L
             val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
             val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            val tracks = trackInfoOf(path)
             VideoProbe(
                 durationMillis = duration,
                 bitrateBps = if (bitrate > 0L) bitrate else bitrateOf(file.length(), duration),
@@ -79,6 +113,10 @@ class MediaCodecVideoTranscoder @Inject constructor(
                 heightPx = height,
                 sizeBytes = file.length(),
                 mime = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_MIMETYPE),
+                fps = tracks.fps,
+                videoBitrateBps = tracks.videoBitrateBps,
+                audioBitrateBps = tracks.audioBitrateBps,
+                hasAudio = tracks.hasAudio,
             )
         }.getOrNull().also { runCatching { retriever.release() } }
     }
@@ -87,13 +125,13 @@ class MediaCodecVideoTranscoder @Inject constructor(
      * The same [VideoBudget] the pipeline encodes against, so the figure shown before a batch is the
      * figure the batch was actually sized for.
      */
-    override fun estimatedOutputBytes(request: VideoCompressRequest, probe: VideoProbe): Long {
-        val size = VideoBudget.scaledDimensions(probe.widthPx, probe.heightPx, request.targetLongEdgePx)
-        val bitrate = VideoBudget.targetBitrateBps(size, VideoBudget.ASSUMED_FPS, request.bitsPerPixel, probe.bitrateBps)
-        val bytes = VideoBudget.outputBytesOf(bitrate, request.audioBitrateBps.toLong(), probe.durationMillis)
-        // A copy bigger than the source is never kept, so promising that size would be a lie.
-        return bytes.coerceAtMost(probe.sizeBytes)
-    }
+    override fun planFor(request: VideoCompressRequest, probe: VideoProbe): VideoPlan = VideoBudget.plan(
+        source = probe.toSource(),
+        targetLongEdgePx = request.targetLongEdgePx,
+        bitsPerPixel = request.bitsPerPixel,
+        maxFps = request.maxFps,
+        fallbackAudioBitrateBps = request.audioBitrateBps.toLong(),
+    )
 
     override suspend fun transcode(
         request: VideoCompressRequest,
@@ -120,7 +158,16 @@ class MediaCodecVideoTranscoder @Inject constructor(
         }
         val measured = probe(request.path) ?: throw TranscodeUnavailable("读不到这个视频的元数据。")
         if (measured.durationMillis <= 0L) throw TranscodeUnavailable("这个视频没有可读的时长，无法安排帧时间戳。")
-        val target = File(source.parent, "${source.nameWithoutExtension}.mg.mp4")
+        val directory = source.parentFile ?: throw TranscodeUnavailable("找不到源文件所在的目录。")
+        // An earlier run may have left a copy here, and overwriting it would throw away a file the
+        // user may still be comparing against, so the next copy is numbered instead.
+        val target = File(
+            directory,
+            CopyPlan.outputName(source.name, ".mp4") { name -> File(directory, name).exists() },
+        )
+        CopyPlan.blocker(measured.sizeBytes, directory.usableSpace, "转码")?.let { reason ->
+            throw TranscodeUnavailable(reason)
+        }
 
         val outcome = VideoTranscodePipeline(source, target, request, measured, onProgress).run()
         val outputBytes = target.length()
@@ -133,7 +180,11 @@ class MediaCodecVideoTranscoder @Inject constructor(
                 outputPath = null,
                 outputUri = null,
                 skippedReason = "转码后反而更大（${outcome.outputWidthPx}×${outcome.outputHeightPx}、" +
-                    "${outcome.bitrateBps / 1_000} kbps），副本已丢弃，原片保留。",
+                    "${outcome.bitrateBps / 1_000} kbps、${outcome.fps} 帧），副本已丢弃，原片保留。",
+                outputWidthPx = outcome.outputWidthPx,
+                outputHeightPx = outcome.outputHeightPx,
+                outputBitrateBps = outcome.bitrateBps,
+                outputFps = outcome.fps,
             )
         }
         MediaScannerHost.scan(context, target.absolutePath)
@@ -142,9 +193,58 @@ class MediaCodecVideoTranscoder @Inject constructor(
             outputBytes = outputBytes,
             outputPath = target.absolutePath,
             outputUri = mediaUris.forPath(target.absolutePath, MediaKind.VIDEO)?.toString(),
+            outputWidthPx = outcome.outputWidthPx,
+            outputHeightPx = outcome.outputHeightPx,
+            outputBitrateBps = outcome.bitrateBps,
+            outputFps = outcome.fps,
         )
+    }
+
+    /**
+     * Reads the tracks themselves, because the container's summary does not say how many frames a
+     * second the video runs at or how much of the bitrate belongs to the sound.
+     */
+    private fun trackInfoOf(path: String): TrackInfo {
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(path)
+            var fps = 0
+            var videoBitrate = 0L
+            var audioBitrate = 0L
+            var hasAudio = false
+            for (index in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(index)
+                val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
+                when {
+                    mime.startsWith("video/") -> {
+                        if (fps <= 0) fps = format.intOr(MediaFormat.KEY_FRAME_RATE, 0)
+                        if (videoBitrate <= 0L) videoBitrate = format.longOr(MediaFormat.KEY_BIT_RATE, 0L)
+                    }
+                    mime.startsWith("audio/") -> {
+                        hasAudio = true
+                        if (audioBitrate <= 0L) audioBitrate = format.longOr(MediaFormat.KEY_BIT_RATE, 0L)
+                    }
+                }
+            }
+            TrackInfo(fps, videoBitrate, audioBitrate, hasAudio)
+        } catch (unreadable: Throwable) {
+            TrackInfo(0, 0L, 0L, false)
+        } finally {
+            runCatching { extractor.release() }
+        }
     }
 
     private fun bitrateOf(sizeBytes: Long, durationMillis: Long): Long =
         if (durationMillis <= 0) 0L else sizeBytes * 8L * 1000L / durationMillis
+
+    private data class TrackInfo(
+        val fps: Int,
+        val videoBitrateBps: Long,
+        val audioBitrateBps: Long,
+        val hasAudio: Boolean,
+    )
+
+    private fun MediaFormat.intOr(key: String, fallback: Int): Int = if (containsKey(key)) getInteger(key) else fallback
+
+    private fun MediaFormat.longOr(key: String, fallback: Long): Long = if (containsKey(key)) getLong(key) else fallback
 }

@@ -14,7 +14,8 @@ Room、仓储一直到可点击的 Compose 界面，不出现「只有接口没�
 ```
 
 - `:core:common`：纯 JVM 领域模型与算法（treemap 布局、感知哈希、聚类、画质指标、来源分类
-  `PhotoCategorizer`、地理分组 `GeoCluster`、视频体积预算 `VideoBudget`、字节格式化）。
+  `PhotoCategorizer`、地理分组 `GeoCluster`、视频体积预算 `VideoBudget`、副本规则 `CopyPlan`、
+  照片压缩计划 `ImageCompressPlan` 与 `ImageOrientation`、字节格式化）。
   不依赖 Android，可直接单元测试。
 - `:core:storage`：设备侧。权限档位（ADR-0001）、卷枚举、两种扫描引擎、MediaStore 读取、灰度解码、
   EXIF、压缩/转码、删除策略与确认队列（ADR-0003）。扩展名→MIME 走 `PathMimeType` 注入点，
@@ -32,7 +33,8 @@ Room、仓储一直到可点击的 Compose 界面，不出现「只有接口没�
   视频进度条是自绘的常显控件）、`live/`（实时占比图）、`trash/`（回收站）。路由贡献 `fileManagerGraph`。
 - `:feature:media`：`hub/`（媒体库与两步分析）、`cluster/`（相似/连拍/相册/拍摄地点分组）、
   `category/`（按来源归类 + EXIF 补采入口）、`detect/`（截图与废片）、`compress/`（图片重编码 +
-  视频真转码，ADR-0007）。`common/MediaSweeper` 是三屏共用的删除通道。
+  视频真转码，ADR-0007；两边的档位、副本保护与逐文件交代见 ADR-0008 / ADR-0009）。
+  `common/MediaSweeper` 是三屏共用的删除通道。
   路由贡献 `mediaGraph`。
 - `:core:storage` 的 `files/`：真实文件系统读写（`FileBrowserRepository` 一层列目录 + `usage` 按需递归、
   `FileOperationRepository` 新建/重命名/移动/复制、`MediaRescan` 注入点）。它与 `scan/` 的索引链路互不
@@ -61,7 +63,9 @@ Room、仓储一直到可点击的 Compose 界面，不出现「只有接口没�
 | 14 | 第三个 tab 与应用内预览 | `files/browser` 提为底部独立 tab（`AppTab` 带 `destinationPattern` 才能点亮）、扫描页卡片退场；`FilePreview` 全屏预览图片(Coil)与视频(平台 `VideoView`)，浏览器行尾与索引 Explorer 详情两处入口，非媒体类型不给入口 | 完成 |
 | 15 | 真机反馈的三处界面缺陷 | 主题层补 `LocalContentColor`（透明 `Scaffold` 让未显式着色的 `Text` 回落到黑色，暗底上等于隐身）；索引 Explorer 改为整页单一 `LazyColumn`（汇总/筛选/排序/treemap 作为首个 item 随列表滚走，文件列表拿到整屏高度）；视频预览弃用 `MediaController`，自绘常显进度条（拖动 seek、播放/暂停按钮、两侧时间码，点画面本身切换播放） | 完成 |
 | 16 | 照片归类与地点聚类 | `PhotoCategorizer` 九类首中即止规则表（GIF/长截图/截图/社交另存/下载/文档扫描/修图导出/相机拍摄/来源不明，每类带一句可复核的理由）+ `ExifProbe` 补采 GPS·机型·拍摄时间（`enrichProvenance()` 与像素解码分开跑，无 `path` 的行走 `content://`）+ `GeoCluster`（一度网格 + 并查集 + 500 米单链接，经度窗口按 `ceil(1/cos φ)` 张开）+ `ClusterPlanner.byLocation()` 出组、`PlaceNameResolver` 反查地名并允许回落到三位小数坐标；Room v1→v2（5 列 + 2 索引）、`exportSchema` 打开、schema 进版本控制；新页面 `media/category` + 首页卡片 + 聚类页「拍摄地点」维度；25 个新 JVM 用例（`PhotoCategorizerTest` 7、`GeoClusterTest` 9、`ClusterPlannerTest` 新增 4 条地点断言、`MigrationColumnDefaultsTest` 5）。决策见 ADR-0006 | 完成（待真机补采验收） |
-| 17 | 视频真转码 | `VideoTranscodePipeline`（MediaExtractor → 解码 → `FrameWriter` 按 stride/pixelStride 归一化 NV12/I420 并缩放 → 编码 AVC → MediaMuxer，音频直通、`KEY_ROTATION` 保留、`finally` 关件并删半成品、`ensureActive` + 10 ms 超时使「停止」立刻生效）；`VideoBudget` 把码率与体积公式收成一处，估算与真转码同源（11 个纯 JVM 用例，带 control 变异验证）；`CompressionRepository.transcodeVideo/transcodeVideos` 复用 ADR-0003 的回收站通道；压缩页拆成图片/视频两套设置、逐文件进度条、底栏「停止」、`MediaProgress.fraction`；首页卡片徽标从「视频转码尚未接入」改成「N 个视频可转码」。决策与已知边界见 ADR-0007 | 代码完成；0.1.8 的包已投 lanpub（vcode 8，可自装），真机验收未跑（见 ROADMAP P0） |
+| 17 | 视频真转码 | `VideoTranscodePipeline`（MediaExtractor → 解码 → `FrameWriter` 按 stride/pixelStride 归一化 NV12/I420 并缩放 → 编码 AVC → MediaMuxer，音频直通、`KEY_ROTATION` 保留、`finally` 关件并删半成品、`ensureActive` + 10 ms 超时使「停止」立刻生效）；`VideoBudget` 把码率与体积公式收成一处，估算与真转码同源（11 个纯 JVM 用例，带 control 变异验证）；`CompressionRepository.transcodeVideo/transcodeVideos` 复用 ADR-0003 的回收站通道；压缩页拆成图片/视频两套设置、逐文件进度条、底栏「停止」、`MediaProgress.fraction`；首页卡片徽标从「视频转码尚未接入」改成「N 个视频可转码」。决策与已知边界见 ADR-0007 | 代码完成；0.1.8 投过 lanpub（vcode 8），0.1.9 已投 lanpub（vcode 9）并装到平板（2026-11-02 冷启动无崩溃），真机验收未跑（见 ROADMAP P0） |
+| 18 | 视频转码的档位与逐文件交代 | 帧率档位「跟源/30/24」三 chip，只压不抬（`VideoBudget.effectiveFps` 取 min）；抽帧按 PTS 分桶而非计数（`VideoFrameGate`：同一目标格只留一帧，留下的重排到目标栅格，50→30 也是 30 帧而不是 25）；估算与实际同源（`VideoBudget.plan`：码率上限取视频轨自己的码率，帧率取轨道声明值，音频按源片音轨真实码率计入，产物体积不超过源片）；副本不覆盖（`CopyPlan.outputName` → `同名.mg.mp4` / `.mg(2).mp4`）与写前空间预检（`CopyPlan.blocker`）；硬编优先（`VideoEncoderChoice`：先问尺寸与码率吃不吃得下，再在吃得下的里挑硬件）；每段自己的 `CompressStage` 状态与「本轮转码结果」清单；`VideoCompressSettings.maxFps` 一路通到编码器。决策见 ADR-0008 | 代码完成；纯 JVM 用例 25+9+4，四个 control 变异实跑会红；0.1.9 已装机（2026-11-02 冷启动无崩溃），真机验收项未跑（见 ROADMAP P0「视频真转码的真机验收」） |
+| 19 | 照片压缩的档位与逐文件交代 | 方向按 EXIF 转正（`ImageOrientation`：四个转角 + 四个镜像方向，先转后镜像）；格式按像素定（`ImageCompressPlan.outputFormat`：还有透明像素的写 PNG，其余写 JPEG——PNG 无损，写成 PNG 只会更大）；副本把原片的 GPS·机型·拍摄时间抄过去（`CARRIED_TAGS`，`Orientation` 不抄）；副本不覆盖（`CopyPlan.outputName`，与视频共用）与写前空间预检（`CopyPlan.blocker`，与视频共用）；删掉原地覆盖那条路（`replaceOriginal`）；画质从数字滑杆改成四档取舍（更清晰/标准/更省空间/最小）；照片不给字节估算，只承诺目标尺寸与质量，每张自己的 `CompressStage` 状态与「本轮压缩结果」清单。决策见 ADR-0009 | 代码完成；纯 JVM 用例 9+6+4，五个 control 变异实跑会红；0.1.9 已装机（2026-11-02 冷启动无崩溃），真机验收项未跑（见 ROADMAP P0「照片压缩的真机验收」） |
 
 ## 构建与校验
 
@@ -109,3 +113,18 @@ ROADMAP P3「单元测试」条目里（`ConfirmationQueue` 与 Room 层未覆�
 15. 视频真转码：选一个 30 秒以上的 1080p 片段 → 转码 → 相册出现 `同名.mg.mp4` 且系统播放器能播（声音
     在、方向没歪、时长对得上）；副本不比原片小时要说「转码后反而更大」并把副本删掉、原片仍在；中途点
     「停止」后盘上不留下半成品；原片进回收站且系统确认被拒时原片与副本都还在。
+16. 视频转码的档位与逐文件交代：同一段片子在「跟源」档下转码，输出帧率应等于源片帧率；切到「24 帧」
+    后转同一个文件，产物的时长应与源片**基本相同**（允许几十毫秒），音画仍同步（听感上没有变声或
+    拖尾），播放器报出的帧率是 24 而不是源片的 60；对同一个文件转两次，第二次应得到 `同名.mg(2).mp4`
+    而不是覆盖第一个副本；压缩页每一行显示自己的状态（转码中的片段显示自己的百分比、完成的显示省了
+    多少与产物参数），批次结束后「本轮转码结果」里能逐条看到每个片段省了多少、哪个被跳过、为什么；
+    中途点「停止」后，仍在排队的片段应显示「已跳过：已停止，这个片段没有转完」而不是一直「转码中」；
+    把目标目录塞满到装不下一份副本时，转码应当场拒绝并说清「剩多少空间、原片多大」。
+17. 照片压缩的档位与逐文件交代：拿一张横着拍的照片压一次，副本在相册里应当是**正着**的
+    （EXIF 里的转角被应用到了像素上，副本不再带 `Orientation`）；拿一张带透明通道的 PNG 压一次，
+    透明区域不能变黑，且副本仍是 PNG；拿一张普通照片压一次，副本应是 JPEG 且比原图小；
+    副本在相册里应仍带原来的拍摄地点与机型（EXIF 被抄了过去），地点分组里能看到它；
+    对同一个文件压两次，第二次应得到 `同名.mg(2).jpg` 而不是覆盖第一个副本；压完不比原图小的照片
+    应被丢弃并说清「重编码后没有变小」；压缩页每一行显示自己的状态与目标（长边与质量），
+    批次结束后「本轮压缩结果」里能逐条看到每张照片省了多少、产物多大、什么格式、哪个被跳过、为什么；
+    目录塞满到装不下一份副本时，压缩应当场拒绝并说清「剩多少空间、原片多大」。

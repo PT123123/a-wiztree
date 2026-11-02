@@ -7,7 +7,11 @@ import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.os.Build
+import com.mediaguardian.core.common.compress.EncoderCandidate
 import com.mediaguardian.core.common.compress.VideoBudget
+import com.mediaguardian.core.common.compress.VideoEncoderChoice
+import com.mediaguardian.core.common.compress.VideoFrameGate
 import com.mediaguardian.core.common.compress.VideoFrameSize
 import java.io.File
 import java.nio.ByteBuffer
@@ -18,6 +22,7 @@ import kotlinx.coroutines.ensureActive
 data class TranscodeOutcome(
     val outputBytes: Long,
     val frames: Int,
+    val droppedFrames: Int,
     val outputWidthPx: Int,
     val outputHeightPx: Int,
     val bitrateBps: Int,
@@ -72,11 +77,12 @@ internal class VideoTranscodePipeline(
             val inputMime = videoFormat.getString(MediaFormat.KEY_MIME)
                 ?: throw TranscodeUnavailable("视频轨没有声明它是什么编码。")
 
-            val fps = frameRateOf(videoFormat)
+            val sourceFps = frameRateOf(videoFormat)
+            val fps = VideoBudget.effectiveFps(sourceFps, request.maxFps)
             val rotation = videoFormat.intOr(MediaFormat.KEY_ROTATION, 0)
             val size = outputSizeOf(videoFormat, request.targetLongEdgePx)
             val bitrate = targetBitrate(videoFormat, size, fps)
-            val (encoderInfo, colorFormat) = chooseEncoder()
+            val (encoderInfo, colorFormat) = chooseEncoder(size, bitrate)
 
             decoder = MediaCodec.createDecoderByType(inputMime).apply {
                 configure(videoFormat, null, null, 0)
@@ -101,10 +107,12 @@ internal class VideoTranscodePipeline(
                 AudioCopier(source.absolutePath, track, MAX_AUDIO_SAMPLE_BYTES).also { audioFormat = it.format }
             }
 
-            val frames = pump(decoder!!, encoder!!, extractor, videoTrack, FrameWriter(size, colorFormat), audio)
+            val gate = VideoFrameGate(sourceFps, fps)
+            val frames = pump(decoder!!, encoder!!, extractor, videoTrack, FrameWriter(size, colorFormat), audio, gate)
             outcome = TranscodeOutcome(
                 outputBytes = target.length(),
                 frames = frames,
+                droppedFrames = gate.dropped,
                 outputWidthPx = size.widthPx,
                 outputHeightPx = size.heightPx,
                 bitrateBps = bitrate,
@@ -140,6 +148,7 @@ internal class VideoTranscodePipeline(
         videoTrack: Int,
         writer: FrameWriter,
         audio: AudioCopier?,
+        gate: VideoFrameGate,
     ): Int {
         extractor.selectTrack(videoTrack)
         var decoderFormat = extractor.getTrackFormat(videoTrack)
@@ -176,8 +185,14 @@ internal class VideoTranscodePipeline(
                     val presentationTimeUs = bufferInfo.presentationTimeUs
                     val endOfStream = bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
                     if (!endOfStream && bufferInfo.size > 0) {
-                        pushFrame(decoder, decodedIndex, decoderFormat, encoder, writer, presentationTimeUs)
-                        frames++
+                        // A frame-rate cap throws frames away here, and the ones that survive are
+                        // retimed onto the target timeline, so the clip keeps its length and its
+                        // pictures stay evenly spaced.
+                        if (gate.accepts(presentationTimeUs)) {
+                            val outputPts = if (gate.retimes) gate.outputTimestampUs() else presentationTimeUs
+                            pushFrame(decoder, decodedIndex, decoderFormat, encoder, writer, outputPts)
+                            frames++
+                        }
                         val now = System.currentTimeMillis()
                         if (now - lastProgressAtMillis > PROGRESS_MIN_INTERVAL_MILLIS) {
                             lastProgressAtMillis = now
@@ -277,7 +292,7 @@ internal class VideoTranscodePipeline(
 
     private fun targetBitrate(videoFormat: MediaFormat, size: VideoFrameSize, fps: Int): Int {
         val declared = videoFormat.longOr(MediaFormat.KEY_BIT_RATE, 0L)
-        val sourceBitrate = if (declared > 0L) declared else probe.bitrateBps
+        val sourceBitrate = if (declared > 0L) declared else probe.sourceVideoBitrateBps
         return VideoBudget.targetBitrateBps(size, fps, request.bitsPerPixel, sourceBitrate).toInt()
     }
 
@@ -285,16 +300,47 @@ internal class VideoTranscodePipeline(
         if (probe.durationMillis <= 0L) 0f
         else (presentationTimeUs / 1_000f / probe.durationMillis.toFloat()).coerceIn(0f, 1f)
 
-    private fun chooseEncoder(): Pair<MediaCodecInfo, Int> {
+    /**
+     * Picks the encoder to work with: hardware first, and only among the ones that say they can do
+     * this size and rate. A software encoder would still produce the same file, just far slower.
+     */
+    private fun chooseEncoder(size: VideoFrameSize, bitrateBps: Int): Pair<MediaCodecInfo, Int> {
+        val offered = mutableListOf<Offered>()
         for (info in MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos) {
             if (!info.isEncoder) continue
             val capabilities = runCatching { info.getCapabilitiesForType(OUTPUT_MIME) }.getOrNull() ?: continue
             val color = PREFERRED_COLOR_FORMATS.firstOrNull { want -> capabilities.colorFormats.any { it == want } }
                 ?: continue
-            return info to color
+            offered += Offered(info, color, supportsTarget(capabilities, size, bitrateBps))
         }
-        throw TranscodeUnavailable("这台设备上没有可用的 H.264 编码器，无法转码。")
+        val chosen = VideoEncoderChoice.pick(
+            offered.map { EncoderCandidate(it.info.name, isHardware(it.info), it.fits) },
+        ) ?: throw TranscodeUnavailable("这台设备上没有可用的 H.264 编码器，无法转码。")
+        val match = offered.first { it.info.name == chosen.name }
+        return match.info to match.colorFormat
     }
+
+    private fun supportsTarget(
+        capabilities: MediaCodecInfo.CodecCapabilities,
+        size: VideoFrameSize,
+        bitrateBps: Int,
+    ): Boolean {
+        val video = runCatching { capabilities.videoCapabilities }.getOrNull() ?: return true
+        val sizeFits = runCatching { video.isSizeSupported(size.widthPx, size.heightPx) }.getOrDefault(true)
+        val range = runCatching { video.bitrateRange }.getOrNull()
+        val bitrateFits = range == null || bitrateBps in range
+        return sizeFits && bitrateFits
+    }
+
+    private fun isHardware(info: MediaCodecInfo): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) info.isHardwareAccelerated
+        else !SOFTWARE_ENCODER_PREFIXES.any { info.name.startsWith(it) }
+
+    private class Offered(
+        val info: MediaCodecInfo,
+        val colorFormat: Int,
+        val fits: Boolean,
+    )
 
     private fun frameRateOf(format: MediaFormat): Int =
         if (format.containsKey(MediaFormat.KEY_FRAME_RATE)) {
@@ -502,6 +548,9 @@ internal class VideoTranscodePipeline(
         const val MAX_FPS = 120
         const val DEFAULT_FPS = 30
         const val MAX_AUDIO_SAMPLE_BYTES = 1 shl 20
+
+        /** The encoders that run on the CPU; on API 28 and older the codec list does not say so. */
+        val SOFTWARE_ENCODER_PREFIXES = listOf("OMX.google.", "c2.android.", "OMX.ffmpeg.")
 
         // Deprecated in favour of the "packed" spellings, but those describe the same byte layout
         // and the hardware encoders we run against still only advertise these two constants.
